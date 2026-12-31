@@ -82,11 +82,7 @@ pub fn handle_pay_invoice(mut ctx: Context<PayInvoice>, invoice_id: [u8; 16], am
                 .total_due
                 .checked_sub(advance.repaid)
                 .ok_or(OjaError::Overflow)?;
-            let share = (amount as u128)
-                .checked_mul(advance.repay_bps as u128)
-                .ok_or(OjaError::Overflow)?
-                / BPS as u128;
-            lender_share = (share as u64).min(remaining);
+            lender_share = compute_lender_share(amount, advance.repay_bps, remaining)?;
 
             if lender_share > 0 {
                 token::transfer_checked(
@@ -150,12 +146,13 @@ pub fn handle_pay_invoice(mut ctx: Context<PayInvoice>, invoice_id: [u8; 16], am
         .ok_or(OjaError::Overflow)?;
     merchant.sale_count = merchant.sale_count.checked_add(1).ok_or(OjaError::Overflow)?;
     let payer_key = accounts.payer.key();
-    if !merchant.recent_payers.contains(&payer_key) {
-        merchant.unique_payers = merchant.unique_payers.checked_add(1).ok_or(OjaError::Overflow)?;
-        let slot = merchant.payer_cursor as usize % RECENT_PAYERS_LEN;
-        merchant.recent_payers[slot] = payer_key;
-        merchant.payer_cursor = ((slot + 1) % RECENT_PAYERS_LEN) as u8;
-    }
+    let merchant_data: &mut Merchant = merchant;
+    record_recent_payer(
+        &mut merchant_data.recent_payers,
+        &mut merchant_data.payer_cursor,
+        &mut merchant_data.unique_payers,
+        payer_key,
+    )?;
     if merchant.first_sale_ts == 0 {
         merchant.first_sale_ts = now;
     }
@@ -180,4 +177,75 @@ pub fn handle_pay_invoice(mut ctx: Context<PayInvoice>, invoice_id: [u8; 16], am
         ts: now,
     });
     Ok(())
+}
+
+pub(crate) fn compute_lender_share(amount: u64, repay_bps: u16, remaining: u64) -> Result<u64> {
+    let share = (amount as u128)
+        .checked_mul(repay_bps as u128)
+        .ok_or(OjaError::Overflow)?
+        / BPS as u128;
+    Ok((share as u64).min(remaining))
+}
+
+pub(crate) fn record_recent_payer(
+    recent_payers: &mut [Pubkey; RECENT_PAYERS_LEN],
+    payer_cursor: &mut u8,
+    unique_payers: &mut u32,
+    payer_key: Pubkey,
+) -> Result<()> {
+    if !recent_payers.contains(&payer_key) {
+        *unique_payers = unique_payers.checked_add(1).ok_or(OjaError::Overflow)?;
+        let slot = *payer_cursor as usize % RECENT_PAYERS_LEN;
+        recent_payers[slot] = payer_key;
+        *payer_cursor = ((slot + 1) % RECENT_PAYERS_LEN) as u8;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lender_share_takes_exact_bps_and_caps_at_remaining() {
+        // 20% of 10.00 USDC (6 decimals) with 5.00 USDC remaining -> 2.00 USDC
+        assert_eq!(compute_lender_share(10_000_000, 2_000, 5_000_000).unwrap(), 2_000_000);
+        // Final repayment never overpays the lender even when 20% exceeds remaining balance
+        assert_eq!(compute_lender_share(10_000_000, 2_000, 750_000).unwrap(), 750_000);
+        // Zero remaining yields zero lender share
+        assert_eq!(compute_lender_share(10_000_000, 2_000, 0).unwrap(), 0);
+        // No u64 overflow on large amounts thanks to u128 intermediate math
+        assert_eq!(
+            compute_lender_share(u64::MAX, 2_000, u64::MAX).unwrap(),
+            ((u64::MAX as u128 * 2_000) / BPS as u128) as u64
+        );
+    }
+
+    #[test]
+    fn recent_payer_ring_buffer_deduplicates_and_wraps_cleanly() {
+        let mut recent = [Pubkey::default(); RECENT_PAYERS_LEN];
+        let mut cursor: u8 = 0;
+        let mut unique: u32 = 0;
+
+        let alice = Pubkey::new_from_array([1; 32]);
+        let bob = Pubkey::new_from_array([2; 32]);
+
+        record_recent_payer(&mut recent, &mut cursor, &mut unique, alice).unwrap();
+        record_recent_payer(&mut recent, &mut cursor, &mut unique, alice).unwrap();
+        assert_eq!(unique, 1);
+        assert_eq!(cursor, 1);
+
+        record_recent_payer(&mut recent, &mut cursor, &mut unique, bob).unwrap();
+        assert_eq!(unique, 2);
+        assert_eq!(cursor, 2);
+
+        // Fill the remaining 14 slots and wrap around slot 0 with a 17th distinct payer
+        for i in 3u8..=17u8 {
+            let payer = Pubkey::new_from_array([i; 32]);
+            record_recent_payer(&mut recent, &mut cursor, &mut unique, payer).unwrap();
+        }
+        assert_eq!(unique, 17);
+        assert_eq!(cursor, 1); // wrapped past 16 -> 0 -> 1
+        assert_eq!(recent[0], Pubkey::new_from_array([17; 32]));
+    }
 }

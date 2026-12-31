@@ -45,19 +45,13 @@ pub fn handle_request_advance(
         merchant.sale_count >= MIN_SALES_FOR_ADVANCE,
         OjaError::NotEnoughHistory
     );
-    let limit = (merchant.total_received as u128)
-        .checked_mul(MAX_ADVANCE_BPS_OF_VOLUME as u128)
-        .ok_or(OjaError::Overflow)?
-        / BPS as u128;
+    let limit = max_advance_from_volume(merchant.total_received)?;
     require!(
         merchant.unique_payers >= MIN_UNIQUE_PAYERS_FOR_ADVANCE,
         OjaError::NotEnoughPayers
     );
     require!((principal as u128) <= limit, OjaError::AdvanceTooLarge);
-    let step = (merchant.completed_advances as usize).min(CREDIT_LADDER.len() - 1);
-    let ladder_cap = CREDIT_LADDER[step]
-        .checked_mul(10u64.pow(ctx.accounts.mint.decimals as u32))
-        .ok_or(OjaError::Overflow)?;
+    let ladder_cap = credit_ladder_cap(merchant.completed_advances, ctx.accounts.mint.decimals)?;
     require!(principal <= ladder_cap, OjaError::AboveCreditLadder);
     require!(
         (MIN_REPAY_BPS..=MAX_REPAY_BPS).contains(&repay_bps),
@@ -65,13 +59,7 @@ pub fn handle_request_advance(
     );
     require!(fee_bps <= MAX_FEE_BPS, OjaError::FeeTooHigh);
 
-    let fee = (principal as u128)
-        .checked_mul(fee_bps as u128)
-        .ok_or(OjaError::Overflow)?
-        / BPS as u128;
-    let total_due = principal
-        .checked_add(fee as u64)
-        .ok_or(OjaError::Overflow)?;
+    let total_due = compute_total_due(principal, fee_bps)?;
 
     let advance = &mut ctx.accounts.advance;
     advance.merchant = merchant.key();
@@ -101,4 +89,61 @@ pub fn handle_request_advance(
         repay_bps,
     });
     Ok(())
+}
+
+pub(crate) fn max_advance_from_volume(total_received: u64) -> Result<u128> {
+    let scaled = (total_received as u128)
+        .checked_mul(MAX_ADVANCE_BPS_OF_VOLUME as u128)
+        .ok_or(OjaError::Overflow)?;
+    Ok(scaled / BPS as u128)
+}
+
+pub(crate) fn credit_ladder_cap(completed_advances: u16, decimals: u8) -> Result<u64> {
+    let step = (completed_advances as usize).min(CREDIT_LADDER.len() - 1);
+    CREDIT_LADDER[step]
+        .checked_mul(10u64.pow(decimals as u32))
+        .ok_or_else(|| OjaError::Overflow.into())
+}
+
+pub(crate) fn compute_total_due(principal: u64, fee_bps: u16) -> Result<u64> {
+    let fee = (principal as u128)
+        .checked_mul(fee_bps as u128)
+        .ok_or(OjaError::Overflow)?
+        / BPS as u128;
+    principal
+        .checked_add(fee as u64)
+        .ok_or_else(|| OjaError::Overflow.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_cap_enforces_thirty_percent_of_lifetime_sales() {
+        assert_eq!(max_advance_from_volume(100_000_000).unwrap(), 30_000_000);
+        assert_eq!(max_advance_from_volume(0).unwrap(), 0);
+        // Floors cleanly on indivisible amounts
+        assert_eq!(max_advance_from_volume(33_333_333).unwrap(), 9_999_999);
+    }
+
+    #[test]
+    fn credit_ladder_scales_with_decimals_and_clamps_at_top_rung() {
+        assert_eq!(credit_ladder_cap(0, 6).unwrap(), 10_000_000);
+        assert_eq!(credit_ladder_cap(1, 6).unwrap(), 25_000_000);
+        assert_eq!(credit_ladder_cap(2, 6).unwrap(), 50_000_000);
+        assert_eq!(credit_ladder_cap(3, 6).unwrap(), 100_000_000);
+        // Beyond the last rung stays capped at 100 USDC
+        assert_eq!(credit_ladder_cap(99, 6).unwrap(), 100_000_000);
+    }
+
+    #[test]
+    fn total_due_adds_fee_bps_and_rejects_overflow() {
+        // 10.00 USDC at 5% (500 bps) -> 10.50 USDC
+        assert_eq!(compute_total_due(10_000_000, 500).unwrap(), 10_500_000);
+        // Zero fee returns exact principal
+        assert_eq!(compute_total_due(25_000_000, 0).unwrap(), 25_000_000);
+        // Overflow on u64::MAX with non-zero fee returns Err instead of wrapping
+        assert!(compute_total_due(u64::MAX, 500).is_err());
+    }
 }
